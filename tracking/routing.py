@@ -5,13 +5,13 @@ websocket_urlpatterns = [
     # 1. Ambulance Tracking: /ws/track/{emergency_id}/
     # This is for patients to watch the ambulance and for drivers to send GPS
     re_path(
-        r'ws/tracking/(?P<emergency_id>\w+)/$', 
+        r'ws/tracking/(?P<emergency_id>[^/]+)/$', 
         consumers.AmbulanceTrackingConsumer.as_asgi()
     ),
 
     # 2. For the Driver (Receiving new mission alerts)
     re_path(
-        r'ws/dispatch/(?P<ambulance_id>\d+)/$', 
+        r'ws/dispatch/(?P<ambulance_id>[^/]+)/$', 
         consumers.DispatchConsumer.as_asgi()
     ),
 

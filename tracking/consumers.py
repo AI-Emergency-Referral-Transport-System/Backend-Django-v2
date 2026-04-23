@@ -9,70 +9,120 @@ from emergencies.models import Emergency
 
 class AmbulanceTrackingConsumer(AsyncWebsocketConsumer):
     async def connect(self):
-        # The URL contains the emergency ID (e.g., ws/track/15/)
         self.user = self.scope["user"]
-        self.emergency_id = self.scope['url_route']['kwargs']['emergency_id']
-        self.room_group_name = f'emergency_{self.emergency_id}'
+        self.emergency_id = self.scope["url_route"]["kwargs"]["emergency_id"]
+        self.room_group_name = f"emergency_{self.emergency_id}"
 
-        # Join the specific mission group
-        # Only allow authenticated users to join a tracking room
         if self.user.is_anonymous:
             await self.close()
-        else:
-            await self.channel_layer.group_add(self.room_group_name, self.channel_name)
-            await self.accept()
+            return
+
+        allowed = await self._is_allowed_tracking_user()
+        if not allowed:
+            await self.close()
+            return
+
+        await self.channel_layer.group_add(self.room_group_name, self.channel_name)
+        await self.accept()
 
     async def disconnect(self, close_code):
         await self.channel_layer.group_discard(self.room_group_name, self.channel_name)
 
-    # Receive GPS data from the DRIVER app
     async def receive(self, text_data):
-        data = json.loads(text_data)
-        lat = data.get('lat')
-        lon = data.get('lon')
-        heading = data.get('heading', 0)
+        if not await self._can_publish_tracking_updates():
+            await self.close()
+            return
 
-        # UPDATE THE DATABASE (Sync operation)
+        data = json.loads(text_data)
+        lat = data.get("lat")
+        lon = data.get("lon")
+        heading = data.get("heading", 0)
         await self.update_ambulance_location(lat, lon)
 
         if lat and lon:
-            # 1. Update the database (Save history in Location_Track)
             await self.record_movement(lat, lon)
-
-            # 2. Broadcast the update to the PATIENT and HOSPITAL apps in the group
             await self.channel_layer.group_send(
                 self.room_group_name,
                 {
-                    'type': 'ambulance_location_update',
-                    'lat': lat,
-                    'lon': lon,
-                    'heading': heading
-                }
+                    "type": "ambulance_location_update",
+                    "lat": lat,
+                    "lon": lon,
+                    "heading": heading,
+                },
             )
 
     @database_sync_to_async
     def update_ambulance_location(self, lat, lon):
-        # This updates the actual PostGIS field in your Ambulance model
         new_point = Point(lon, lat, srid=4326)
-
-        # Only update the ambulance belonging to the logged-in driver
         Ambulance.objects.filter(driver=self.user).update(current_location=new_point)
 
-    # This method sends the broadcasted data to everyone in the room
     async def ambulance_location_update(self, event):
-        await self.send(text_data=json.dumps({
-            'lat': event['lat'],
-            'lon': event['lon'],
-            'heading': event['heading']
-        }))
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "lat": event["lat"],
+                    "lon": event["lon"],
+                    "heading": event["heading"],
+                }
+            )
+        )
+
+    @database_sync_to_async
+    def record_movement(self, lat, lon):
+        try:
+            emergency = Emergency.objects.get(id=self.emergency_id)
+            pnt = Point(float(lon), float(lat), srid=4326)
+            if emergency.assigned_ambulance_id is None:
+                return
+            Location_Track.objects.create(
+                emergency=emergency,
+                ambulance_id=emergency.assigned_ambulance_id,
+                coordinates=pnt
+            )
+        except Exception:
+            pass
+
+    @database_sync_to_async
+    def _is_allowed_tracking_user(self):
+        try:
+            emergency = Emergency.objects.get(id=self.emergency_id)
+        except Emergency.DoesNotExist:
+            return False
+        user_role = getattr(self.user, "role", None)
+        if user_role == "patient":
+            return emergency.patient_id == self.user.id
+        if user_role == "driver":
+            return (
+                emergency.assigned_ambulance_id is not None
+                and emergency.assigned_ambulance.driver_id == self.user.id
+            )
+        return False
+
+    @database_sync_to_async
+    def _can_publish_tracking_updates(self):
+        try:
+            emergency = Emergency.objects.get(id=self.emergency_id)
+        except Emergency.DoesNotExist:
+            return False
+        return (
+            getattr(self.user, "role", None) == "driver"
+            and emergency.assigned_ambulance_id is not None
+            and emergency.assigned_ambulance.driver_id == self.user.id
+        )
 
 class DispatchConsumer(AsyncWebsocketConsumer):
     async def connect(self):
-        # Grab ambulance_id from the URL (from the regex named group)
-        self.ambulance_id = self.scope['url_route']['kwargs']['ambulance_id']
+        self.user = self.scope["user"]
+        self.ambulance_id = self.scope["url_route"]["kwargs"]["ambulance_id"]
         self.personal_group = f"ambulance_driver_{self.ambulance_id}"
 
-        # Join their unique private group
+        if self.user.is_anonymous:
+            await self.close()
+            return
+        if not await self._is_allowed_dispatch_user():
+            await self.close()
+            return
+
         await self.channel_layer.group_add(self.personal_group, self.channel_name)
         await self.accept()
 
@@ -83,27 +133,36 @@ class DispatchConsumer(AsyncWebsocketConsumer):
         )
     
     async def new_emergency_alert(self, event):
-        # This only fires for the nearby drivers targeted by the view
         await self.send(text_data=json.dumps(event["data"]))
+
+    @database_sync_to_async
+    def _is_allowed_dispatch_user(self):
+        if getattr(self.user, "role", None) != "driver":
+            return False
+        return Ambulance.objects.filter(id=self.ambulance_id, driver=self.user).exists()
 
 class HospitalNotificationConsumer(AsyncWebsocketConsumer):
     async def connect(self):
-        # Extract hospital ID from URL
-        self.hospital_id = self.scope['url_route']['kwargs']['hospital_id']
-        
-        #  Validate UUID format to prevent malformed group names
+        self.user = self.scope["user"]
+        self.hospital_id = self.scope["url_route"]["kwargs"]["hospital_id"]
+
+        if self.user.is_anonymous:
+            await self.close()
+            return
+
         try:
             uuid.UUID(str(self.hospital_id))
-            self.group_name = f'hospital_{self.hospital_id}'
-            
+            if not await self._is_allowed_hospital_user():
+                await self.close()
+                return
+            self.group_name = f"hospital_{self.hospital_id}"
             await self.channel_layer.group_add(self.group_name, self.channel_name)
             await self.accept()
         except ValueError:
-            # Drop connection if the ID is not a valid UUID
             await self.close()
 
     async def disconnect(self, close_code):
-        if hasattr(self, 'group_name'):
+        if hasattr(self, "group_name"):
             await self.channel_layer.group_discard(self.group_name, self.channel_name)
 
     async def new_emergency_alert(self, event):
@@ -117,18 +176,12 @@ class HospitalNotificationConsumer(AsyncWebsocketConsumer):
             "eta": event.get("eta", "Calculating...")
         }))
 
-    # Helper method used by AmbulanceTrackingConsumer (keep it robust)
     @database_sync_to_async
-    def record_movement(self, lat, lon):
-        try:
-            emergency = Emergency.objects.get(id=self.emergency_id)
-           
-            pnt = Point(float(lon), float(lat), srid=4326)
-            
-            Location_Track.objects.create(
-                emergency=emergency,
-                ambulance=emergency.ambulance,
-                coordinates=pnt
-            )
-        except Exception:
-            pass
+    def _is_allowed_hospital_user(self):
+        if getattr(self.user, "role", None) != "hospital_admin":
+            return False
+        from hospitals.models import Hospital
+
+        return Hospital.objects.filter(id=self.hospital_id, admin=self.user).exists()
+
+

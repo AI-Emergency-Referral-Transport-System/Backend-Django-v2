@@ -52,3 +52,19 @@ class ProfileSerializer(serializers.ModelSerializer):
             "updated_at",
         )
         read_only_fields = ("id", "user", "updated_at")
+
+
+class PasswordResetRequestSerializer(serializers.Serializer):
+    phone_number = serializers.CharField(max_length=32)
+
+    def validate_phone_number(self, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("Phone number is required.")
+        return value
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    phone_number = serializers.CharField(max_length=32)
+    code = serializers.CharField(max_length=6, min_length=6)
+    new_password = serializers.CharField(min_length=8, max_length=128)

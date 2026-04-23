@@ -6,9 +6,11 @@ from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.contrib.gis.measure import D 
+from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema, inline_serializer
 
 from common.permissions import RolePermission
 from emergencies.models import Emergency
+from emergencies.serializers import EmergencyDetailSerializer
 from hospitals.models import Hospital
 from hospitals.serializers import HospitalSerializer, HospitalResourceUpdateSerializer
 
@@ -46,6 +48,10 @@ class HospitalResourceUpdateAPIView(APIView):
     permission_classes = [RolePermission]
     allowed_roles = {"hospital_admin"}
 
+    @extend_schema(
+        request=HospitalResourceUpdateSerializer,
+        responses={200: HospitalResourceUpdateSerializer},
+    )
     def put(self, request):
         hospital = get_object_or_404(Hospital, admin=request.user)
         serializer = HospitalResourceUpdateSerializer(hospital, data=request.data, partial=True)
@@ -74,13 +80,13 @@ class HospitalIncomingEmergenciesAPIView(APIView):
     permission_classes = [RolePermission]
     allowed_roles = {"hospital_admin"}
 
+    @extend_schema(responses={200: EmergencyDetailSerializer(many=True)})
     def get(self, request):
-        from emergencies.serializers import EmergencyDetailSerializer
         hospital = get_object_or_404(Hospital, admin=request.user)
         incoming = Emergency.objects.filter(
-            hospital=hospital,
-            status__in=[Emergency.Status.REQUESTED, Emergency.Status.ASSIGNED],
-        ).select_related("patient", "ambulance", "hospital")
+            selected_hospital=hospital,
+            status__in=[Emergency.Status.PENDING, Emergency.Status.ACCEPTED, Emergency.Status.RETRIEVED],
+        ).select_related("patient", "assigned_ambulance", "selected_hospital")
         serializer = EmergencyDetailSerializer(incoming, many=True)
         return Response(serializer.data)
 
@@ -94,18 +100,15 @@ class HospitalApproveEmergencyAPIView(APIView):
     permission_classes = [RolePermission]
     allowed_roles = {"hospital_admin"}
 
+    @extend_schema(
+        request=inline_serializer(name="HospitalApproveRequest", fields={}),
+        responses={200: OpenApiResponse(description="Emergency approved")},
+    )
     def post(self, request, emergency_id):
         hospital = get_object_or_404(Hospital, admin=request.user)
-        emergency = get_object_or_404(Emergency, id=emergency_id, hospital=hospital)
-
-        if emergency.status != Emergency.Status.REQUESTED:
-            return Response(
-                {"detail": "Only emergencies in 'requested' state can be approved."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        emergency.status = Emergency.Status.ASSIGNED
-        emergency.save(update_fields=["status"])
+        emergency = get_object_or_404(Emergency, id=emergency_id, selected_hospital=hospital)
+        emergency.set_flow_step(6)
+        emergency.save(update_fields=["flow_step", "updated_at"])
         return Response({"detail": "Emergency approved. Hospital is preparing."}, status=status.HTTP_200_OK)
 
 
@@ -118,19 +121,21 @@ class HospitalRejectEmergencyAPIView(APIView):
     permission_classes = [RolePermission]
     allowed_roles = {"hospital_admin"}
 
+    @extend_schema(
+        request=inline_serializer(name="HospitalRejectRequest", fields={}),
+        responses={200: OpenApiResponse(description="Emergency rejected")},
+    )
     def post(self, request, emergency_id):
         hospital = get_object_or_404(Hospital, admin=request.user)
         emergency = get_object_or_404(
             Emergency,
             id=emergency_id,
-            hospital=hospital,
-            status__in=[Emergency.Status.REQUESTED, Emergency.Status.ASSIGNED],
+            selected_hospital=hospital,
+            status__in=[Emergency.Status.PENDING, Emergency.Status.ACCEPTED, Emergency.Status.RETRIEVED],
         )
-
-        # Clear hospital so assigment logic can reroute
-        emergency.hospital = None
-        emergency.status = Emergency.Status.REQUESTED
-        emergency.save(update_fields=["hospital", "status"])
+        emergency.selected_hospital = None
+        emergency.set_flow_step(3)
+        emergency.save(update_fields=["selected_hospital", "flow_step", "updated_at"])
         return Response({"detail": "Emergency rejected. It will be reassigned."}, status=status.HTTP_200_OK)
 
 
@@ -142,13 +147,17 @@ class HospitalPatientArrivedAPIView(APIView):
     permission_classes = [RolePermission]
     allowed_roles = {"hospital_admin"}
 
+    @extend_schema(
+        request=inline_serializer(name="HospitalArrivedRequest", fields={}),
+        responses={200: OpenApiResponse(description="Emergency completed at hospital")},
+    )
     def post(self, request, emergency_id):
         hospital = get_object_or_404(Hospital, admin=request.user)
         emergency = get_object_or_404(
             Emergency,
             id=emergency_id,
-            hospital=hospital,
-            status=Emergency.Status.IN_PROGRESS,
+            selected_hospital=hospital,
+            status__in=[Emergency.Status.DELIVERED, Emergency.Status.RETRIEVED],
         )
         emergency.mark_completed()
         return Response({"detail": "Patient arrival confirmed. Emergency completed."}, status=status.HTTP_200_OK)
@@ -163,6 +172,29 @@ class HospitalNearbyAPIView(APIView):
     permission_classes = [RolePermission]
     allowed_roles = {"patient", "driver", "hospital_admin"}
     
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="lat",
+                type=float,
+                location=OpenApiParameter.QUERY,
+                description="Latitude of the patient.",
+            ),
+            OpenApiParameter(
+                name="lng",
+                type=float,
+                location=OpenApiParameter.QUERY,
+                description="Longitude of the patient.",
+            ),
+            OpenApiParameter(
+                name="radius",
+                type=int,
+                location=OpenApiParameter.QUERY,
+                description="Search radius in meters.",
+            ),
+        ],
+        responses={200: HospitalSerializer(many=True)},
+    )
     def get(self, request):
         try:
             lat = float(request.query_params["lat"])
@@ -194,3 +226,4 @@ class HospitalNearbyAPIView(APIView):
         
         serializer = HospitalSerializer(hospitals, many=True)
         return Response(serializer.data)
+        

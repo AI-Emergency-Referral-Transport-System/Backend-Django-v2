@@ -2,16 +2,24 @@ services:
   backend:
     build:
       context: .
-    command: python manage.py runserver 0.0.0.0:8000
+    command: sh -c "until python manage.py migrate; do echo 'waiting for db'; sleep 2; done; python manage.py runserver 0.0.0.0:8000"
     env_file:
       - .env
     volumes:
       - .:/app
     ports:
       - "8000:8000"
+    restart: unless-stopped
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/admin/login/')\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
 
   db:
     image: postgis/postgis:16-3.4
@@ -19,15 +27,23 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   redis:
     image: redis:7-alpine
     ports:
       - "6379:6379"
+    restart: unless-stopped
 
 volumes:
   postgres_data:
